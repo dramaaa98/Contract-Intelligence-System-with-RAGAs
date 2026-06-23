@@ -1,0 +1,31 @@
+# Constraints to resolve dependency conflicts reported by pip
+# Pins chosen to satisfy chainlit, google libs, gradio, streamlit, tensorflow, and others
+# Adjust versions if you intentionally need newer features.
+
+packaging>=23.2.0
+fastapi<0.111.0,>=0.110.1
+uvicorn<0.26.0,>=0.25.0
+starlette<0.38.0,>=0.37.2
+dataclasses-json>=0.6.4
+
+# Protobuf for many Google packages and tensorflow
+protobuf==3.20.3
+
+# Imaging / web
+pillow==10.0.1
+markupsafe==2.0.1
+anyio==3.7.1
+
+# Retry / async libs
+# leave `tenacity` unpinned to allow resolver select compatible version
+
+# PDF library: leave unpinned to allow resolver choose compatible version
+# (requirements.txt pins a compatible range: pypdf>=4.0.1,<5.0.0)
+
+# OpenTelemetry pins required by opentelemetry exporter packages
+opentelemetry-exporter-otlp-proto-grpc==1.24.0
+opentelemetry-exporter-otlp-proto-common==1.24.0
+opentelemetry-proto==1.24.0
+opentelemetry-sdk==1.24.0
+
+# Add additional pins below as needed
