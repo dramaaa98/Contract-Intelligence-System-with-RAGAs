@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import random
+import threading
 from copy import deepcopy
 
 from ragas import EvaluationDataset, evaluate
@@ -28,16 +29,46 @@ from ragas.metrics import (
     ContextRecall,
     Faithfulness,
 )
-from langchain_mistralai import ChatMistralAI
+from ragas.run_config import RunConfig
 
 from .config import Settings
 from .cuad_loader import CUADQAPair
 from .knowledge_base import HybridKnowledgeBase
 from .models import EvaluationResult
-from .rag_chain import RAGService
+from .rag_chain import RAGService, RateLimitedChatMistralAI
 from .session_manager import SessionManager
 
 logger = logging.getLogger(__name__)
+
+# A dispatch-rate limiter (see rag_chain.py's MISTRAL_RATE_LIMITER) only
+# controls how often NEW requests get started -- it says nothing about
+# how many requests are simultaneously in flight awaiting a response.
+# With max_workers=4 and individual Mistral responses sometimes taking
+# 10-30+ seconds under load, multiple requests can genuinely overlap on
+# the wire even while dispatch is correctly paced. Confirmed via a real
+# run where the sequential sampling loop (one call at a time, wait for
+# full completion) had almost no 429s, while this same evaluate() phase
+# at max_workers=4 saw near-total failure across every metric -- pointing
+# at the account's real limit being concurrency-based (max in-flight
+# requests), not purely a steady-state dispatch rate. Dropped to 1 to
+# fully serialize and remove any possibility of overlap; raise only after
+# confirming a run completes cleanly at this setting first.
+_RAGAS_RUN_CONFIG = RunConfig(
+    max_workers=1,
+    max_retries=6,
+    max_wait=20,
+    timeout=180,
+    log_tenacity=True,
+)
+
+# Guards against overlapping run_evaluation() calls. A previous run kept
+# executing (RAGAS's own async executor doesn't get cancelled just because
+# the HTTP request handler returns) while a second /api/v1/evaluate
+# request started a fresh run concurrently -- roughly doubling demand on
+# an already rate-limited Mistral key and turning occasional 429s into
+# near-total failure. This makes a second concurrent call fail fast with
+# a clear error instead of silently competing for the same quota.
+_evaluation_lock = threading.Lock()
 
 
 def _sample_qa_pairs(
@@ -71,12 +102,13 @@ def _sample_qa_pairs(
     return rng.sample(pool, n_actual)
 
 
-def run_evaluation(
+def _run_evaluation_impl(
     knowledge_base: HybridKnowledgeBase,
     settings: Settings,
     qa_pairs: list[CUADQAPair],
     n_samples: int = 20,
     clause_types: list[str] | None = None,
+    contract_full_text: dict[str, str] | None = None,
 ) -> EvaluationResult:
     """
     Run RAGAS over a sample of real CUAD annotations.
@@ -111,15 +143,48 @@ def run_evaluation(
             knowledge_base=knowledge_base,
             session_manager=tmp_sessions,
             settings=settings,
+            contract_full_text=contract_full_text,
         )
 
         samples: list[SingleTurnSample] = []
+        sample_clause_types: list[str] = []
+        sample_answer_sources: list[str] = []
         skipped_refusals = 0
-        for pair in sampled:
+        for i, pair in enumerate(sampled):
             # Use first answer span as ground truth reference
+            # Tested joining all answer_texts as the reference (hoping a
+            # narrow answer_texts[0] was artificially capping recall).
+            # That was backwards: RAGAS's recall metric decomposes the
+            # reference into claims and checks how many are covered --
+            # joining multiple spans grew the claim count faster than
+            # retrieval (still top_k=4) could cover them, dropping recall
+            # from 0.131 to 0.097. It did improve answer_correctness
+            # (0.363 -> 0.414), since that metric scores similarity to a
+            # richer reference rather than per-claim coverage. Reverted to
+            # answer_texts[0] since recall is the metric under
+            # investigation; revisit this tradeoff if correctness becomes
+            # the priority instead.
             ground_truth = pair.answer_texts[0] if pair.answer_texts else ""
 
-            response = rag.chat("ragas_eval", pair.question)
+            # Each CUAD Q&A pair is an independent, standalone question --
+            # not a turn in an ongoing conversation. Previously these all
+            # shared session_id="ragas_eval", so from sample #2 onward
+            # RAGService.chat() saw non-empty history and fired an extra,
+            # unnecessary rewrite-chain call before the real answer call --
+            # silently ~doubling Mistral request volume across the eval
+            # loop and contributing directly to sustained 429s. A unique
+            # per-sample session keeps history empty and skips that call.
+            # CUAD questions are scoped to one specific contract
+            # ("highlight parts of *this contract*..."), so retrieval
+            # should be too -- otherwise this benchmark silently tests
+            # cross-portfolio disambiguation across all 510 contracts
+            # rather than actual retrieval quality within the right
+            # document, which per-sample inspection showed was the real
+            # cause of a stuck context_recall score across every prior
+            # retrieval-side experiment.
+            response = rag.chat(
+                f"ragas_eval_{i}", pair.question, contract_title=pair.contract_title
+            )
             answer_lower = response.answer.strip().lower()
 
             # RAGAS's Faithfulness/AnswerRelevancy metrics decompose the
@@ -136,6 +201,32 @@ def run_evaluation(
                 "i don't know based on the provided documents" in answer_lower
             if is_empty or is_refusal:
                 skipped_refusals += 1
+                # Log enough to tell apart two very different situations:
+                # (a) retrieval genuinely found nothing relevant in the
+                # scoped contract (a real gap, expected for some questions)
+                # vs (b) retrieval found plausible content but the answer
+                # prompt refused anyway (an over-conservative prompt, fixable
+                # independent of retrieval). Contract scoping increased the
+                # refusal rate substantially (1-2/50 before, up to 18/50
+                # after) -- this is the data needed to tell which of the
+                # two is actually driving that increase.
+                contexts_preview = [
+                    d["content"][:150] for d in response.source_documents
+                ]
+                logger.warning(
+                    "Refused/empty answer (skip #%d)\n"
+                    "  clause_type: %s\n"
+                    "  contract_title: %s\n"
+                    "  question: %s\n"
+                    "  answer: %r\n"
+                    "  retrieved_contexts (truncated): %s",
+                    skipped_refusals,
+                    pair.clause_type,
+                    pair.contract_title,
+                    pair.question[:200],
+                    response.answer[:200],
+                    contexts_preview,
+                )
                 continue
 
             samples.append(
@@ -147,6 +238,16 @@ def run_evaluation(
                     ],
                     reference=ground_truth,
                 )
+            )
+            sample_clause_types.append(pair.clause_type)
+            first_source_meta = (
+                response.source_documents[0]["metadata"]
+                if response.source_documents else {}
+            )
+            sample_answer_sources.append(
+                "structured_extraction"
+                if first_source_meta.get("source") == "structured_extraction"
+                else "rag"
             )
 
         if skipped_refusals:
@@ -171,7 +272,7 @@ def run_evaluation(
         dataset = EvaluationDataset(samples=samples)
 
         # Wrap Mistral for RAGAS metric LLM
-        mistral = ChatMistralAI(
+        mistral = RateLimitedChatMistralAI(
             api_key=settings.mistral_api_key,
             model=settings.ragas_llm_model,
             temperature=0.0,
@@ -203,9 +304,76 @@ def run_evaluation(
         errors: list[str] = []
         for name, metric in metrics:
             try:
-                result = evaluate(dataset=dataset, metrics=[metric])
+                result = evaluate(
+                    dataset=dataset,
+                    metrics=[metric],
+                    run_config=_RAGAS_RUN_CONFIG,
+                )
                 df = result.to_pandas()
                 scores[name] = float(df[name].mean()) if name in df.columns else None
+
+                # Log the worst-scoring individual samples for context_recall
+                # -- this is data RAGAS already computed per-sample before we
+                # average it away. After several macro-level retrieval
+                # changes (chunk size, breadth, tokenization, embedding
+                # model) left the aggregate recall score essentially flat,
+                # the aggregate alone isn't diagnostic anymore. Looking at
+                # specific low-scoring questions/references/retrieved
+                # contexts costs nothing extra and tells us whether this is
+                # a genuine retrieval miss, a reference/formatting mismatch,
+                # or judge-LLM inconsistency -- which no further parameter
+                # sweep can distinguish.
+                if name in df.columns:
+                    if len(sample_clause_types) == len(df):
+                        df = df.copy()
+                        df["clause_type"] = sample_clause_types
+                        df["answer_source"] = sample_answer_sources
+                        breakdown = (
+                            df.groupby("clause_type")[name]
+                            .agg(["mean", "count"])
+                            .sort_values("mean")
+                        )
+                        logger.warning(
+                            "%s by clause_type (worst first):\n%s",
+                            name,
+                            breakdown.to_string(),
+                        )
+                        source_breakdown = (
+                            df.groupby("answer_source")[name]
+                            .agg(["mean", "count"])
+                        )
+                        logger.warning(
+                            "%s by answer_source (structured_extraction vs "
+                            "rag) -- tests whether terse structured answers "
+                            "score differently than full-sentence RAG "
+                            "answers:\n%s",
+                            name,
+                            source_breakdown.to_string(),
+                        )
+                    else:
+                        logger.warning(
+                            "Skipping %s clause-type breakdown: sample count "
+                            "mismatch (%d clause_types vs %d scored rows) -- "
+                            "check ordering assumptions if this happens.",
+                            name, len(sample_clause_types), len(df),
+                        )
+
+                if name == "context_recall" and name in df.columns:
+                    worst = df.nsmallest(3, name)
+                    for _, row in worst.iterrows():
+                        contexts_preview = [
+                            c[:150] for c in row.get("retrieved_contexts", [])
+                        ]
+                        logger.warning(
+                            "Low context_recall sample (score=%.3f)\n"
+                            "  question: %s\n"
+                            "  reference: %s\n"
+                            "  retrieved_contexts (truncated): %s",
+                            row[name],
+                            row.get("user_input", "")[:200],
+                            row.get("reference", "")[:200],
+                            contexts_preview,
+                        )
             except Exception as exc:
                 logger.warning("RAGAS metric '%s' failed: %s", name, exc)
                 scores[name] = None
@@ -223,3 +391,40 @@ def run_evaluation(
     except Exception as exc:
         logger.exception("RAGAS evaluation failed")
         return EvaluationResult(error=str(exc))
+
+
+def run_evaluation(
+    knowledge_base: HybridKnowledgeBase,
+    settings: Settings,
+    qa_pairs: list[CUADQAPair],
+    n_samples: int = 20,
+    clause_types: list[str] | None = None,
+    contract_full_text: dict[str, str] | None = None,
+) -> EvaluationResult:
+    """
+    Public entry point -- wraps _run_evaluation_impl with a non-blocking
+    lock so a second /api/v1/evaluate call while one is already running
+    fails fast with a clear message, instead of starting a second full
+    RAGAS run that competes with the first for the same rate-limited
+    Mistral quota (this previously turned occasional 429s into
+    near-total failure across both runs).
+    """
+    if not _evaluation_lock.acquire(blocking=False):
+        return EvaluationResult(
+            error=(
+                "An evaluation is already running. Wait for it to finish "
+                "before starting another -- running two at once competes "
+                "for the same Mistral rate limit and causes both to fail."
+            )
+        )
+    try:
+        return _run_evaluation_impl(
+            knowledge_base=knowledge_base,
+            settings=settings,
+            qa_pairs=qa_pairs,
+            n_samples=n_samples,
+            clause_types=clause_types,
+            contract_full_text=contract_full_text,
+        )
+    finally:
+        _evaluation_lock.release()

@@ -31,6 +31,11 @@ class AppState:
     cache_service: LLMCacheService
     # CUAD Q&A pairs kept for RAGAS evaluation
     cuad_qa_pairs: list[CUADQAPair] = field(default_factory=list)
+    # Full, unchunked contract text keyed by contract_title -- used for
+    # structured-field extraction (Document Name, Agreement Date) that
+    # needs the document's opening section, not fragmented chunks. See
+    # structured_fields.py.
+    contract_full_text: dict[str, str] = field(default_factory=dict)
 
 
 _state: AppState | None = None
@@ -79,8 +84,16 @@ def build_app_state(
     )
 
     # ── Chunking ──────────────────────────────────────────────────────────
+    # Preserve full text per contract before it gets fragmented -- needed
+    # for structured-field extraction (Document Name, Agreement Date),
+    # since that content lives in the preamble and chunk boundaries only
+    # get in the way of finding it reliably.
+    contract_full_text = {
+        doc.metadata["contract_title"]: doc.page_content for doc in raw_docs
+    }
+
     logger.info("Splitting %d CUAD documents …", len(raw_docs))
-    chunks = split_documents(raw_docs, settings)
+    chunks = split_documents(raw_docs, settings, qa_pairs=qa_pairs)
     logger.info("  → %d chunks", len(chunks))
 
     # ── Embeddings + vector store ──────────────────────────────────────────
@@ -105,6 +118,7 @@ def build_app_state(
         session_manager=session_manager,
         cache_service=cache_service,
         cuad_qa_pairs=qa_pairs,
+        contract_full_text=contract_full_text,
     )
     logger.info("AppState ready. %d CUAD Q&A pairs available for RAGAS.", len(qa_pairs))
     return _state

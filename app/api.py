@@ -42,6 +42,7 @@ def _rag(state: AppState = Depends(get_app_state)) -> RAGService:
         knowledge_base=state.knowledge_base,
         session_manager=state.session_manager,
         settings=state.settings,
+        contract_full_text=state.contract_full_text,
     )
 
 
@@ -141,6 +142,7 @@ def evaluate_endpoint(
         qa_pairs=state.cuad_qa_pairs,
         n_samples=body.n_samples,
         clause_types=body.clause_types,
+        contract_full_text=state.contract_full_text,
     )
 
 
