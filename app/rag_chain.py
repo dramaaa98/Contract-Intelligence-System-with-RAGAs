@@ -275,6 +275,10 @@ class RAGService:
                 )
                 if extracted:
                     answer_sentence, context_snippet = extracted
+                    logger.info(
+                        "Structured extraction: clause_type=%s answer=%r context_len=%d",
+                        clause_type, answer_sentence, len(context_snippet),
+                    )
                     response = RAGResponse(
                         answer=answer_sentence,
                         grounded=True,

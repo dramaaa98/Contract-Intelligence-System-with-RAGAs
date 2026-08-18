@@ -56,8 +56,8 @@ logger = logging.getLogger(__name__)
 _RAGAS_RUN_CONFIG = RunConfig(
     max_workers=1,
     max_retries=6,
-    max_wait=20,
-    timeout=180,
+    max_wait=60,
+    timeout=300,
     log_tenacity=True,
 )
 
@@ -197,8 +197,11 @@ def _run_evaluation_impl(
             # marks partial-but-substantive answers as ungrounded even
             # though they contain real content RAGAS can score.
             is_empty = not answer_lower
-            is_refusal = answer_lower.startswith("i don't know") or \
-                "i don't know based on the provided documents" in answer_lower
+            is_refusal = (
+                answer_lower.startswith("i don't know")
+                or "i don't know based on the provided documents" in answer_lower
+                or answer_lower in ("not_found", "not found", "n/a", "none found")
+            )
             if is_empty or is_refusal:
                 skipped_refusals += 1
                 # Log enough to tell apart two very different situations:
@@ -372,6 +375,22 @@ def _run_evaluation_impl(
                             row[name],
                             row.get("user_input", "")[:200],
                             row.get("reference", "")[:200],
+                            contexts_preview,
+                        )
+                if name == "faithfulness" and name in df.columns:
+                    worst = df.nsmallest(3, name)
+                    for _, row in worst.iterrows():
+                        contexts_preview = [
+                            c[:200] for c in row.get("retrieved_contexts", [])
+                        ]
+                        logger.warning(
+                            "Low faithfulness sample (score=%.3f)\n"
+                            "  question: %s\n"
+                            "  answer: %s\n"
+                            "  retrieved_contexts (truncated): %s",
+                            row[name],
+                            row.get("user_input", "")[:200],
+                            row.get("response", "")[:200],
                             contexts_preview,
                         )
             except Exception as exc:

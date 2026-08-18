@@ -17,12 +17,16 @@ back to normal RAG retrieval) rather than guessing when nothing confident
 is found.
 """
 
+
 from __future__ import annotations
 
 import re
 
 # Clause types handled by this module instead of semantic retrieval.
-STRUCTURED_CLAUSE_TYPES = frozenset({"Document Name", "Agreement Date", "Effective Date"})
+STRUCTURED_CLAUSE_TYPES = frozenset({
+    "Document Name", "Agreement Date", "Effective Date",
+    "Governing Law", "Expiration Date",
+})
 
 # How much of the contract's start to search. The title/date almost always
 # appears in the preamble; searching the whole document risks matching an
@@ -33,13 +37,15 @@ _TITLE_SEARCH_WINDOW = 500
 
 _TITLE_RE = re.compile(
     r"(?:Exhibit\s+[\w.]+\s+)?"
-    r"([A-Z][A-Z0-9 ,\.&\-/']{4,80}?"
-    r"(?:AGREEMENT|CONTRACT|LICENSE|LEASE|ARRANGEMENT))"
+    r"([A-Za-z][A-Za-z0-9 ,\.&\-/']{4,80}?"
+    r"(?:AGREEMENT|Agreement|CONTRACT|Contract|LICENSE|License"
+    r"|LEASE|Lease|ARRANGEMENT|Arrangement))"
     r"\s+(?=This\b|THIS\b|\(|dated\b|made\b|is\s+entered)",
 )
 
 _DATE_TRIGGER_RE = re.compile(
-    r"(?:dated|entered into|made)(?:\s+and\s+(?:entered into|made))?"
+    r"(?:dated|entered into|made)(?:\s+effective)?"
+    r"(?:\s+and\s+(?:entered into|made))?"
     r"\s+(?:as of|on)?\s*(?:this\s+)?"
     r"("
     r"(?:the\s+)?\d{1,2}\s?(?:s\s?t|n\s?d|r\s?d|t\s?h)?\s+day\s+of\s+[A-Z][a-z]+,?\s+\d{4}"
@@ -52,44 +58,55 @@ _DATE_TRIGGER_RE = re.compile(
 
 _CONTEXT_WINDOW_RADIUS = 150
 
-
-def _surrounding_context(full_text: str, matched_value: str) -> str:
-    """Return a window of real contract text surrounding a matched value,
-    instead of just the bare extracted fact. Faithfulness scoring needs an
-    actual passage to check a claim against -- a context that's just the
-    same short string as the answer gives it nothing to work with."""
-    window = full_text[:_SEARCH_WINDOW]
-    idx = window.find(matched_value)
-    if idx == -1:
-        return matched_value
-    start = max(0, idx - _CONTEXT_WINDOW_RADIUS)
-    end = min(len(window), idx + len(matched_value) + _CONTEXT_WINDOW_RADIUS)
-    return window[start:end].strip()
+_ORDINAL_TOKEN_RE = re.compile(r"(\d+)(st|nd|rd|th)\b", re.IGNORECASE)
 
 
-def extract_document_title(full_text: str) -> str | None:
-    """Best-effort extraction of a contract's title from its own text.
-
-    Looks for an all-caps (or mostly-caps) run of words ending in a
-    common agreement-type word, near the start of the document, followed
-    by a natural transition into the recital sentence ("This Agreement
-    is...", an opening parenthetical, etc). Does not require the title to
-    be on its own line -- CUAD's context text is frequently one
-    continuous run with no real line breaks preserved from the source
-    PDF. Returns the first match, or None if nothing confident is found.
+def _fuzzy_ordinal_pattern(value: str) -> str:
+    """Build a regex pattern matching `value` as-is, plus variants where
+    PDF text-extraction inserted a stray space around an ordinal suffix
+    -- "17th", "17 th", and "17t h" should all match. Non-ordinal
+    substrings are matched literally (re.escape'd), so values with no
+    ordinal in them (jurisdictions, titles) just become a plain literal
+    search with no behavior change.
     """
+    parts = []
+    last = 0
+    for m in _ORDINAL_TOKEN_RE.finditer(value):
+        parts.append(re.escape(value[last:m.start()]))
+        digit, suffix = m.group(1), m.group(2)
+        # Tolerate a space before the suffix AND a space inside the
+        # suffix's two letters -- these are independent artifacts and
+        # either, both, or neither may be present in the source text.
+        parts.append(
+            re.escape(digit) + r"\s?"
+            + re.escape(suffix[0]) + r"\s?" + re.escape(suffix[1])
+        )
+        last = m.end()
+    parts.append(re.escape(value[last:]))
+    return "".join(parts)
+
+
+def _surrounding_context_at(full_text: str, match_start: int, match_len: int) -> str:
+    """Return a window of real contract text surrounding a KNOWN match
+    position, rather than re-searching for the value. Re-searching is
+    unsafe: a jurisdiction name, date, or title fragment can legitimately
+    appear elsewhere in the document (an address, an unrelated date
+    reference), and a second independent search has no way to prefer
+    the original clause's occurrence over that unrelated one."""
+    start = max(0, match_start - _CONTEXT_WINDOW_RADIUS)
+    end = min(len(full_text), match_start + match_len + _CONTEXT_WINDOW_RADIUS)
+    return full_text[start:end].strip()
+
+def extract_document_title(full_text: str) -> tuple[str, int, int] | None:
+    
     window = full_text[:_TITLE_SEARCH_WINDOW]
     m = _TITLE_RE.search(window)
     if not m:
         return None
     title = m.group(1).strip()
-    # Guard against matching a mid-sentence fragment that happens to be
-    # capitalized (e.g. a defined term) -- require it to look like a
-    # standalone heading (allow trailing punctuation only).
     if len(title.split()) > 12:
         return None
-    return title
-
+    return title, m.start(1), len(m.group(1))
 
 _SPLIT_ORDINAL_RE = re.compile(r"(\d)\s?(s\s?t|n\s?d|r\s?d|t\s?h)\b", re.IGNORECASE)
 
@@ -104,19 +121,13 @@ def _fix_split_ordinal(text: str) -> str:
     return _SPLIT_ORDINAL_RE.sub(_repl, text)
 
 
-def extract_agreement_date(full_text: str) -> str | None:
-    """Best-effort extraction of a contract's execution/effective date.
-
-    Looks for common preamble phrasing ("entered into as of...", "dated
-    this...", etc.) followed by a date in one of a few common formats,
-    within the document's opening section. Returns the matched date
-    string as written, or None if nothing confident is found.
-    """
-    window = full_text[:_SEARCH_WINDOW]
-    m = _DATE_TRIGGER_RE.search(window)
+def extract_agreement_date(full_text: str) -> tuple[str, int, int] | None:
+    
+    m = _DATE_TRIGGER_RE.search(full_text)
     if not m:
         return None
-    return _fix_split_ordinal(m.group(1).strip())
+    raw = m.group(1)
+    return _fix_split_ordinal(raw.strip()), m.start(1), len(raw)
 
 
 _EFFECTIVE_DATE_RE = re.compile(
@@ -130,26 +141,56 @@ _EFFECTIVE_DATE_RE = re.compile(
 )
 
 
-def extract_effective_date(full_text: str) -> str | None:
-    """Best-effort extraction of a contract's effective date.
-
-    Tries phrasing that explicitly says "effective" first (some contracts
-    distinguish a separate effective date from the signing date). Falls
-    back to the general agreement-date pattern if no explicit "effective"
-    phrasing is found, since many contracts use the same date for both
-    and CUAD's own annotations sometimes conflate the two clause types.
-    """
+def extract_effective_date(full_text: str) -> tuple[str, int, int] | None:
+    
     window = full_text[:_SEARCH_WINDOW]
     m = _EFFECTIVE_DATE_RE.search(window)
     if m:
-        return _fix_split_ordinal(m.group(1).strip())
+        raw = m.group(1)
+        return _fix_split_ordinal(raw.strip()), m.start(1), len(raw)
     return extract_agreement_date(full_text)
 
+_GOVERNING_LAW_RE = re.compile(
+    r"(?i:govern(?:ed|ing)\s+by(?:\s+and\s+construed\s+in\s+accordance\s+with)?"
+    r"\s+the\s+laws?\s+of\s+(?:the\s+)?(?:State\s+of\s+)?)"
+    r"([A-Z][a-zA-Z]+(?:\s+(?:of\s+)?[A-Z][a-zA-Z]+)*)"
+    r"(?=[,\.;\n]|\s+(?:without|excluding|applicable|and\b)|$)",
+)
+
+
+def extract_governing_law(full_text: str) -> tuple[str, int, int] | None:
+    
+    m = _GOVERNING_LAW_RE.search(full_text)
+    if not m:
+        return None
+    return m.group(1).strip(), m.start(1), len(m.group(1))
+
+
+_EXPIRATION_DATE_RE = re.compile(
+    r"(?:shall\s+)?(?:expire|terminat\w*)\s+(?:on|as\s+of)\s+"
+    r"("
+    r"(?:the\s+)?\d{1,2}\s?(?:s\s?t|n\s?d|r\s?d|t\s?h)?\s+day\s+of\s+[A-Z][a-z]+,?\s+\d{4}"
+    r"|[A-Z][a-z]+\.?\s+\d{1,2},?\s+\d{4}"
+    r"|\d{1,2}/\d{1,2}/\d{4}"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def extract_expiration_date(full_text: str) -> tuple[str, int, int] | None:
+    
+    m = _EXPIRATION_DATE_RE.search(full_text)
+    if not m:
+        return None
+    raw = m.group(1)
+    return _fix_split_ordinal(raw.strip()), m.start(1), len(raw)
 
 ANSWER_TEMPLATES = {
     "Document Name": "The name of this contract is {value}.",
     "Agreement Date": "This contract's agreement date is {value}.",
     "Effective Date": "This contract's effective date is {value}.",
+    "Governing Law": "This contract is governed by the laws of {value}.",
+    "Expiration Date": "This contract's expiration date is {value}.",
 }
 
 
@@ -166,20 +207,27 @@ def extract_structured_field(
     techniques that need subject-predicate sentence structure to work
     correctly, and score poorly on a bare noun phrase or date even when
     it's factually correct. context_snippet is real surrounding contract
-    text, not just the bare value repeated, so faithfulness has an actual
-    passage to check the claim against.
+    text located at the extractor's own match position, not just the
+    bare value repeated, so faithfulness has an actual passage to check
+    the claim against -- and not a coincidental unrelated occurrence of
+    the same value elsewhere in the document.
     """
-    value = None
+    result = None
     if clause_type == "Document Name":
-        value = extract_document_title(full_text)
+        result = extract_document_title(full_text)
     elif clause_type == "Agreement Date":
-        value = extract_agreement_date(full_text)
+        result = extract_agreement_date(full_text)
     elif clause_type == "Effective Date":
-        value = extract_effective_date(full_text)
+        result = extract_effective_date(full_text)
+    elif clause_type == "Governing Law":
+        result = extract_governing_law(full_text)
+    elif clause_type == "Expiration Date":
+        result = extract_expiration_date(full_text)
 
-    if not value:
+    if not result:
         return None
 
+    value, match_start, match_len = result
     answer_sentence = ANSWER_TEMPLATES[clause_type].format(value=value)
-    context_snippet = _surrounding_context(full_text, value)
+    context_snippet = _surrounding_context_at(full_text, match_start, match_len)
     return answer_sentence, context_snippet
